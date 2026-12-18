@@ -1,0 +1,48 @@
+{
+  "runtime": "host",
+  "repos": [
+    { "name": "example-app", "url": "https://github.com/your-org/example-app.git", "branch": "main" }
+  ],
+  "knowledge": { "maxChars": 32000 },
+  "model": "sonnet",
+  "timeoutSec": 2700,
+  "maxBudgetUsd": 2,
+  "maxConcurrent": 4,
+  "maxPerActor": 2,
+  "stopGraceSec": 5,
+  "audit": {
+    "resultPreviewChars": 300
+  },
+  "container": {
+    "image": "trex-runner:2026-12-05",
+    "credentialFile": "secrets/claude.env",
+    "memory": "4g",
+    "cpus": "2",
+    "pidsLimit": 512,
+    "tmpfsSize": "256m"
+  },
+  "connections": [],
+  "tests": {
+    "hosts": [],
+    "productionOrganisations": []
+  },
+  "store": {
+    "mongoUrl": "mongodb://127.0.0.1:6020",
+    "database": "trex"
+  },
+  "orchestrator": {
+    "pollMs": 250,
+    "leaseSec": 10
+  },
+  "slack": {
+    "credentialFile": "secrets/slack.env",
+    "usersFile": "config/users.json",
+    "allowedChannels": [],
+    "anyMember": false,
+    "joinChannels": false,
+    "maxMessageChars": 2900,
+    "followChannel": false,
+    "persona": false,
+    "memory": true
+  }
+}

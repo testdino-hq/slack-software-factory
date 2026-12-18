@@ -1,0 +1,42 @@
+# The Slack app Trex runs as. Create it at https://api.slack.com/apps -> Create New App -> From a manifest.
+# It asks for the least it needs: to be told when it is mentioned, to post and attach files, to put
+# an emoji on the message that asked, to read files attached to a mention, to read the thread it is
+# mentioned in (public and private channels), to show people's names and tell members from guests, and
+# to list and join public channels (slack.joinChannels). The two message events let it
+# hear replies without a mention in threads it is already in (slack.followThreads); it acts on one only
+# when a small model judges it meant for Trex. With slack.followChannel the same events let it pick up
+# work written anywhere in an allowed channel.
+display_information:
+  name: Trex
+  description: Your team's AI software factory. Mention it with a question, a change or a test.
+features:
+  bot_user:
+    display_name: trex
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - chat:write
+      - reactions:write
+      - files:write
+      - files:read
+      - channels:history
+      - groups:history
+      - users:read
+      - channels:read
+      - channels:join
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_mention
+      - message.channels
+      - message.groups
+      - channel_created
+      - channel_left
+      - member_joined_channel
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

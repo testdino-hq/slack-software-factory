@@ -1,0 +1,23 @@
+# Trex's slack as a systemd user service. Copy to ~/.config/systemd/user/, adjust the paths, then:
+#   systemctl --user daemon-reload && systemctl --user enable --now trex-slack
+#   sudo loginctl enable-linger $USER     # keep it running after you log out
+# %h is your home folder. Node 24 or newer must be found on PATH below (add its folder if you use nvm).
+[Unit]
+Description=Trex slack
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/trex
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# Docker must answer before Trex starts: runs and the sealed network need it.
+ExecStartPre=/bin/sh -c "until docker info >/dev/null 2>&1; do sleep 5; done"
+ExecStart=/usr/bin/env node src/cli/trex.mts slack
+Restart=always
+RestartSec=30
+StandardOutput=append:%h/trex/data/slack-gateway.log
+StandardError=append:%h/trex/data/slack-gateway.log
+
+[Install]
+WantedBy=default.target

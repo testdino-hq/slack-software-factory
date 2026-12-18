@@ -1,0 +1,242 @@
+# Runs recipe/ against code/ on an emulator or simulator; actions are commit-pinned since secrets flow here.
+name: Device run
+# What Trex finds its run by: the branch it pushed (one a thread), the platform, and the attempt.
+run-name: ${{ github.ref_name }} ${{ inputs.platform }} ${{ inputs.attempt }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: android or ios
+        type: choice
+        options: [android, ios]
+        required: true
+      secrets:
+        description: The run's own secrets, encrypted with the lab's key (never stored here)
+        required: false
+        default: ''
+      android_api:
+        description: Android API level of the emulator (29 to 35)
+        required: false
+        default: '34'
+      xcode:
+        description: Xcode version, one this machine has (16.4, 26.2, ...)
+        required: false
+        default: '16.4'
+      ios_device:
+        description: iOS simulator model (iPhone 16, iPhone 17, ...)
+        required: false
+        default: 'iPhone 16'
+      attempt:
+        description: The attempt, as Trex names it (so that it finds this run among the thread's)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '24'
+
+jobs:
+  android:
+    if: inputs.platform == 'android'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      PLATFORM: android
+      # The emulator here can only be x86_64: native code a recipe builds must include it.
+      ANDROID_ABI: x86_64
+      ANDROID_API: ${{ inputs.android_api }}
+    steps:
+      # A build plus an emulator image fills the disk otherwise; only toolsets the lab never uses go.
+      - name: Make room on the disk
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force > /dev/null || true
+          df -h / | tail -1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # First, before any of the run's code: see .github/open-secrets.mjs.
+      - name: Open the run's secrets
+        env:
+          LAB_KEY: ${{ secrets.LAB_KEY }}
+          RUN_SECRETS: ${{ inputs.secrets }}
+        run: node .github/open-secrets.mjs
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check the device asked for
+        run: |
+          case "$ANDROID_API" in 29|30|31|32|33|34|35) ;; *) echo "android_api must be 29 to 35, not '$ANDROID_API'"; exit 1 ;; esac
+      # Caches are branch-scoped and each thread has its own branch, so no thread restores another's build.
+      - name: Restore what earlier attempts in this thread built
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.npm
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            code/**/android/.gradle
+            code/**/android/build
+            code/**/android/app/build
+            code/**/android/app/.cxx
+          key: android-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: android-${{ github.ref_name }}-
+      # Its output is kept with the results as well as in the log, so a failure can be read afterwards.
+      - name: Build
+        id: build
+        working-directory: code
+        timeout-minutes: 20
+        run: |
+          export RESULTS="$GITHUB_WORKSPACE/results"; mkdir -p "$RESULTS"
+          set -o pipefail
+          bash ../recipe/build.sh 2>&1 | tee "$RESULTS/build-output.txt"
+      # Kept whether or not the build or the tests pass: a retry is what it is for.
+      - name: Keep what this attempt built, for the next
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.npm
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            code/**/android/.gradle
+            code/**/android/build
+            code/**/android/app/build
+            code/**/android/app/.cxx
+          key: android-${{ github.ref_name }}-${{ github.run_id }}
+      - name: Let the emulator use the machine's virtualisation
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Test
+        timeout-minutes: 20
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ inputs.android_api }}
+          arch: x86_64
+          target: google_apis
+          avd-name: device-lab
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          working-directory: code
+          script: bash -c 'set -o pipefail; RESULTS="$GITHUB_WORKSPACE/results" bash ../recipe/test.sh 2>&1 | tee "$GITHUB_WORKSPACE/results/test-output.txt"'
+      - name: Keep the run's secrets out of what is kept
+        id: scrub
+        if: always()
+        # Longest value first so nested ones leave nothing; files still holding one go, else nothing is kept.
+        run: |
+          [ -d results ] && [ -n "${RUN_SECRET_NAMES:-}" ] || exit 0
+          patterns=()
+          for name in $RUN_SECRET_NAMES; do value="${!name:-}"; [ -n "$value" ] && patterns+=(-e "$value"); done
+          [ ${#patterns[@]} -gt 0 ] || exit 0
+          find results -type f -exec grep -IlF "${patterns[@]}" -- {} + 2>/dev/null | while IFS= read -r file; do
+            perl -pi -e 'BEGIN { @v = sort { length($b) <=> length($a) } grep { length } map { $ENV{$_} } split / /, $ENV{RUN_SECRET_NAMES}; $re = join "|", map { quotemeta } @v } s/$re/[secret removed]/g' -- "$file" || true
+          done
+          find results -type f -exec grep -lF "${patterns[@]}" -- {} + 2>/dev/null | while IFS= read -r file; do rm -f -- "$file"; echo "removed a file that held a secret"; done
+          if find results -type f -exec grep -lF "${patterns[@]}" -- {} + 2>/dev/null | grep -q .; then echo "a secret could not be taken out of the results, so none are kept"; exit 1; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.scrub.outcome == 'success'
+        with:
+          name: results
+          path: results/
+          retention-days: 3
+
+  ios:
+    if: inputs.platform == 'ios'
+    runs-on: macos-15
+    timeout-minutes: 70
+    env:
+      PLATFORM: ios
+      SIMULATOR: ${{ inputs.ios_device }}
+      XCODE_VERSION: ${{ inputs.xcode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # First, before any of the run's code: see .github/open-secrets.mjs.
+      - name: Open the run's secrets
+        env:
+          LAB_KEY: ${{ secrets.LAB_KEY }}
+          RUN_SECRETS: ${{ inputs.secrets }}
+        run: node .github/open-secrets.mjs
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Use the Xcode asked for
+        run: |
+          version='^[0-9]{2}\.[0-9]+(\.[0-9]+)?$'
+          [[ "$XCODE_VERSION" =~ $version ]] && [ -d "/Applications/Xcode_$XCODE_VERSION.app" ] || { echo "xcode '$XCODE_VERSION' is not on this machine; it has: $(ls /Applications | sed -n 's/^Xcode_\(.*\)\.app$/\1/p' | tr '\n' ' ')"; exit 1; }
+          sudo xcode-select -s "/Applications/Xcode_$XCODE_VERSION.app"
+          xcodebuild -version
+      # As for Android: this thread's earlier attempts only, restored by branch.
+      - name: Restore what earlier attempts in this thread built
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.npm
+            ~/Library/Caches/CocoaPods
+            code/**/ios/Pods
+            ~/Library/Developer/Xcode/DerivedData
+          key: ios-${{ inputs.xcode }}-${{ github.ref_name }}-${{ github.run_id }}
+          restore-keys: ios-${{ inputs.xcode }}-${{ github.ref_name }}-
+      - name: Build
+        id: build
+        working-directory: code
+        timeout-minutes: 25
+        run: |
+          export RESULTS="$GITHUB_WORKSPACE/results"; mkdir -p "$RESULTS"
+          set -o pipefail
+          bash ../recipe/build.sh 2>&1 | tee "$RESULTS/build-output.txt"
+      - name: Keep what this attempt built, for the next
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.npm
+            ~/Library/Caches/CocoaPods
+            code/**/ios/Pods
+            ~/Library/Developer/Xcode/DerivedData
+          key: ios-${{ inputs.xcode }}-${{ github.ref_name }}-${{ github.run_id }}
+      - name: Start the simulator
+        timeout-minutes: 5
+        run: |
+          model='^[A-Za-z0-9 ()-]{1,40}$'
+          [[ "$SIMULATOR" =~ $model ]] && xcrun simctl list devicetypes | awk -v m="$SIMULATOR (" 'index($0, m) == 1 { found = 1 } END { exit !found }' || { echo "no '$SIMULATOR' simulator with Xcode $XCODE_VERSION; it has:"; xcrun simctl list devicetypes | grep -E '^iP(hone|ad)'; exit 1; }
+          udid=$(xcrun simctl create device-lab "$SIMULATOR")
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          echo "SIMULATOR_UDID=$udid" >> "$GITHUB_ENV"
+      - name: Test
+        working-directory: code
+        timeout-minutes: 25
+        run: |
+          set -o pipefail
+          RESULTS="$GITHUB_WORKSPACE/results" bash ../recipe/test.sh 2>&1 | tee "$GITHUB_WORKSPACE/results/test-output.txt"
+      - name: Keep the run's secrets out of what is kept
+        id: scrub
+        if: always()
+        # Longest value first so nested ones leave nothing; files still holding one go, else nothing is kept.
+        run: |
+          [ -d results ] && [ -n "${RUN_SECRET_NAMES:-}" ] || exit 0
+          patterns=()
+          for name in $RUN_SECRET_NAMES; do value="${!name:-}"; [ -n "$value" ] && patterns+=(-e "$value"); done
+          [ ${#patterns[@]} -gt 0 ] || exit 0
+          find results -type f -exec grep -IlF "${patterns[@]}" -- {} + 2>/dev/null | while IFS= read -r file; do
+            perl -pi -e 'BEGIN { @v = sort { length($b) <=> length($a) } grep { length } map { $ENV{$_} } split / /, $ENV{RUN_SECRET_NAMES}; $re = join "|", map { quotemeta } @v } s/$re/[secret removed]/g' -- "$file" || true
+          done
+          find results -type f -exec grep -lF "${patterns[@]}" -- {} + 2>/dev/null | while IFS= read -r file; do rm -f -- "$file"; echo "removed a file that held a secret"; done
+          if find results -type f -exec grep -lF "${patterns[@]}" -- {} + 2>/dev/null | grep -q .; then echo "a secret could not be taken out of the results, so none are kept"; exit 1; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.scrub.outcome == 'success'
+        with:
+          name: results
+          path: results/
+          retention-days: 3

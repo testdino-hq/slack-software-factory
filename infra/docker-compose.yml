@@ -1,0 +1,13 @@
+# Trex's own database. Separate from every other database on the machine: its own container, port and volume.
+name: trex
+services:
+  trex-mongodb:
+    image: mongo:7-jammy
+    container_name: trex-mongodb
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6020:27017"
+    volumes:
+      - trex-mongodb-data:/data/db
+volumes:
+  trex-mongodb-data:

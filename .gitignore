@@ -1,0 +1,21 @@
+# Installed packages
+node_modules/
+
+# Everything Trex writes while running: threads, request logs, audit trail, repo copies
+data/
+
+# Credentials. Never committed.
+secrets/
+*.env
+!tests/fixtures/fake.env
+
+# Scratch: test sandboxes, copies taken before risky edits, mutation-check leftovers
+tests/.tmp/
+.backups/
+*.mutation-backup
+
+.DS_Store
+
+
+# Python's cache for the helper scripts
+__pycache__/

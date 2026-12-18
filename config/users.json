@@ -1,0 +1,10 @@
+{
+  "users": {
+    "U0123ABCD": {
+      "name": "Asha",
+      "roles": [
+        "developer"
+      ]
+    }
+  }
+}

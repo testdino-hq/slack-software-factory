@@ -1,0 +1,44 @@
+[
+  {
+    "name": "skald",
+    "about": "Skald web analytics for your website, from the server log: visits, pages, sources, countries, AI assistant and crawler fetches, leads, conversions, 404s, search figures",
+    "url": "https://stats.example.com/traffic-mcp",
+    "credentialFile": "secrets/skald.env",
+    "credentialName": "SKALD_API_KEY",
+    "allow": [],
+    "for": ["question", "test"],
+    "guidance": "Use for website traffic, marketing site, blog, SEO, leads and AI-crawler questions. Start with list_sites. Dates are YYYY-MM-DD in the site's time zone, default the last 7 whole days. Say 'visits (an upper bound on people)', never users; requests are not people. Name withheld or partial days. It only reads."
+  },
+  {
+    "name": "google_analytics",
+    "about": "Google Analytics 4 for your properties: reports on users, sessions, pages, events, conversions, funnels and realtime traffic",
+    "run": ["data/tools/google-analytics-mcp/bin/analytics-mcp"],
+    "credentialFile": "secrets/google-analytics.env",
+    "credentialName": "GOOGLE_APPLICATION_CREDENTIALS,GOOGLE_CLOUD_PROJECT",
+    "allow": [],
+    "for": ["question", "test"],
+    "guidance": "Start with get_account_summaries to find the property id, then run_report. Give date ranges explicitly and say which property and time zone a number is from. GA4 counts only visitors whose browser ran the tag (consent banners and blockers lower it): for total traffic, prefer server-log analytics where you have it. It only reads."
+  },
+  {
+    "name": "posthog",
+    "about": "PostHog product analytics: events, people, insights, funnels, feature flags, experiments, session recordings, and SQL over all of it",
+    "url": "https://mcp.posthog.com/mcp",
+    "credentialFile": "secrets/posthog.env",
+    "credentialName": "API_KEY",
+    "commands": "posthog",
+    "allow": [],
+    "for": ["question", "test"],
+    "guidance": "Count real customers: where a query takes PostHog's own test-account filter (filterTestAccounts), set it to true. Before deciding PostHog cannot do something, find its tool with search; before saying a tool is not available, call it. To pin one project, add ?project_id=<id> to the url."
+  },
+  {
+    "name": "azure",
+    "about": "Azure, where your services run: their resources, their health and metrics, and their logs (Azure Monitor, Log Analytics)",
+    "run": ["data/tools/azure-mcp/node_modules/.bin/azmcp", "server", "start", "--mode", "single"],
+    "credentialFile": "secrets/azure.env",
+    "credentialName": "AZURE_TENANT_ID,AZURE_CLIENT_ID,AZURE_CLIENT_SECRET,AZURE_SUBSCRIPTION_ID",
+    "commands": "azure",
+    "allow": [],
+    "for": ["question", "test"],
+    "guidance": "Use the subscription it is set up with (leave subscription out). Query logs with the monitor tool's monitor_workspace_log_query, over a narrow time window first. It can only read: writing to production is for a person to do."
+  }
+]

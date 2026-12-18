@@ -1,0 +1,90 @@
+#!/usr/bin/env node
+// Stand-in docker: logs each call to $HOME/docker.log and runs the stand-in CLI as the container would.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+const note = (entry) => fs.appendFileSync(path.join(process.env.HOME, 'docker.log'), `${JSON.stringify(entry)}\n`);
+const after = (flag) => args.flatMap((arg, i) => (arg === flag ? [args[i + 1]] : []));
+const say = (text) => process.stdout.write(`${text}\n`);
+
+// STUB_DOCKER_STOP_AT=image|gateway|cleanup: the runner that called this is sent a stop at that moment.
+const at = process.env.STUB_DOCKER_STOP_AT;
+const now = args[0] === 'image' ? 'image' : args[0] === 'run' && args.includes('--detach') ? 'gateway' : args[0] === 'rm' && args[1] === '-f' ? 'cleanup' : '';
+const marker = path.join(process.env.HOME, 'stop-sent');
+if (at && at === now && !fs.existsSync(marker)) {
+  fs.writeFileSync(marker, '');
+  process.kill(process.ppid, 'SIGTERM');
+  // Long enough for the signal to be waiting for the runner when this command returns to it.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+}
+
+if (args[0] === 'version') say(process.env.STUB_DOCKER_VERSION ?? '29.0.0');
+else if (args[0] === 'image') process.exit(process.env.STUB_DOCKER_NO_IMAGE ? 1 : 0);
+else if (args[0] === 'logs') say('gateway up on 8080');
+else if (args[0] === 'inspect') say('true');
+else if (args[0] === 'run' && after('--entrypoint')[0] === 'go') {
+  // Go module fetch: noted and marked fetched in the /gomod store; STUB_GO_FAIL makes it fail.
+  const mounts = Object.fromEntries(after('--mount').map((mount) => {
+    const fields = Object.fromEntries(mount.split(',').map((field) => field.split('=')));
+    return [fields.target, { source: fields.source, readonly: mount.split(',').includes('readonly') }];
+  }));
+  note({ goFetch: true, mounts, given: Object.fromEntries(after('--env').map((entry) => entry.split('='))), workdir: after('--workdir')[0], network: after('--network')[0], command: args.slice(args.indexOf('--entrypoint') + 3) });
+  if (process.env.STUB_GO_FAIL) {
+    process.stderr.write('go: github.com/example/gone@v1.0.0: reading https://proxy.golang.org/...: 404 Not Found\n');
+    process.exit(1);
+  }
+  fs.writeFileSync(path.join(mounts['/gomod'].source, `fetched-${after('--workdir')[0].replace(/[^a-z0-9]/gi, '-')}`), '');
+}
+else if (args[0] === 'run' && after('--entrypoint')[0] === 'true') {
+  // STUB_DOCKER_MOUNT_LAG=<n>: the first n mount checks fail, as Docker Desktop file sharing briefly can.
+  const counted = path.join(process.env.HOME, 'mount-checks');
+  const done = Number(fs.existsSync(counted) ? fs.readFileSync(counted, 'utf8') : 0);
+  fs.writeFileSync(counted, String(done + 1));
+  if (done < Number(process.env.STUB_DOCKER_MOUNT_LAG ?? 0)) {
+    process.stderr.write('docker: Error response from daemon: invalid mount config for type "bind": bind source path does not exist: /host_mnt/somewhere\n');
+    process.exit(125);
+  }
+  process.exit(0);
+}
+else if (args[0] === 'run') {
+  const image = args.findIndex((arg) => arg === process.env.TREX_IMAGE);
+  const mounts = Object.fromEntries(after('--mount').map((mount) => {
+    const fields = Object.fromEntries(mount.split(',').map((field) => field.split('=')));
+    return [fields.target, { source: fields.source, readonly: mount.split(',').includes('readonly') }];
+  }));
+  const given = Object.fromEntries(after('--env').map((entry) => (entry.includes('=') ? entry.split('=') : [entry, process.env[entry]])));
+  note({ run: after('--name')[0], detached: args.includes('--detach'), network: after('--network')[0], mounts, given, command: args.slice(image + 1) });
+  if (args.includes('--detach')) say('0000000000000000');
+  else {
+    // The workspace as the container would see it: each folder under the name it was mounted as.
+    const workspace = path.join(process.env.HOME, `workspace-${after('--name')[0]}`);
+    fs.mkdirSync(workspace, { recursive: true });
+    for (const [target, mount] of Object.entries(mounts)) {
+      if (target.startsWith('/workspace/') && !fs.existsSync(path.join(workspace, path.basename(target)))) fs.symlinkSync(mount.source, path.join(workspace, path.basename(target)));
+    }
+    // With no container, in-container tool paths in --mcp-config are mapped back to their mounted folders.
+    const places = Object.entries(mounts).flatMap(([target, mount]) => [[target, mount.source], [path.dirname(target), path.dirname(mount.source)]]).sort((a, b) => b[0].length - a[0].length);
+    const forCli = args.slice(image + 1).map((arg, i, all) => (all[i - 1] === '--mcp-config' ? places.reduce((text, [target, source]) => (target.startsWith('/trex/') ? text.split(target).join(source) : text), arg) : arg));
+    const child = spawn('claude', forCli, {
+      cwd: mounts['/workspace']?.source ?? workspace,
+      stdio: 'inherit',
+      // STUB_NO_BROWSER is for the stand-in CLI: a test's way of having the browser's tools go missing.
+      env: { PATH: process.env.PATH, ...given, STUB_WORKDIR: '/workspace', STUB_NO_BROWSER: process.env.STUB_NO_BROWSER ?? '', STUB_SECRETS_FILE: mounts['/run/trex/logins.env']?.source ?? '', STUB_NO_BRIDGE: process.env.STUB_NO_BRIDGE ?? '', HOME: mounts['/state'].source, CLAUDE_CONFIG_DIR: path.join(mounts['/state'].source, 'claude') },
+    });
+    for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => child.kill(signal));
+    // So that `docker stop <name>` can find the run to end.
+    fs.writeFileSync(path.join(process.env.HOME, `docker-run-${after('--name')[0]}.pid`), String(child.pid));
+    child.on('close', (code, signal) => process.exit(signal ? 143 : (code ?? 1)));
+  }
+} else {
+  note({ asked: args.join(' ') });
+  if (args[0] === 'stop') {
+    try {
+      process.kill(Number(fs.readFileSync(path.join(process.env.HOME, `docker-run-${args.at(-1)}.pid`), 'utf8')), 'SIGTERM');
+    } catch {
+      // no such run, or already ended
+    }
+  }
+}

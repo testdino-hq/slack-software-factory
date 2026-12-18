@@ -1,0 +1,4 @@
+# Google's own Analytics tool server (https://github.com/googleanalytics/google-analytics-mcp), which
+# Trex starts as a program for GA4 questions. Installed into data/tools/google-analytics-mcp by
+# scripts/install_tools.py, in a virtual environment of its own. Pin the version you have reviewed.
+analytics-mcp==1.1.1

@@ -1,0 +1,35 @@
+{
+  "name": "trex",
+  "version": "0.1.0",
+  "description": "An AI software factory in Slack: answers questions across your repositories, opens draft pull requests and tests your product in a browser, with Claude Code in sealed containers.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "trex": "node src/cli/trex.mts",
+    "audit": "node src/cli/audit.mts",
+    "typecheck": "tsc -p tsconfig.json",
+    "image": "node -e \"process.stdout.write(require('./config/trex.json').container.image)\" | xargs -I{} docker build -t {} images/runner",
+    "test": "node --test --test-concurrency=6 --test-timeout=180000 \"tests/**/*.test.mts\"",
+    "typecheck:tests": "tsc -p tsconfig.tests.json",
+    "db:up": "docker compose -f infra/docker-compose.yml up -d",
+    "db:down": "docker stop trex-mongodb",
+    "test:unit": "node --test --test-concurrency=6 \"tests/unit/**/*.test.mts\"",
+    "hygiene": "python3 scripts/hygiene.py",
+    "check": "npm run typecheck && npm run typecheck:tests && npm run hygiene && npm run test:unit"
+  },
+  "dependencies": {
+    "@slack/bolt": "5.1.0",
+    "mongodb": "7.9.1",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "25.4.0",
+    "@types/ws": "8.18.2",
+    "typescript": "5.9.3",
+    "ws": "8.23.0"
+  }
+}

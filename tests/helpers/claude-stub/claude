@@ -1,0 +1,313 @@
+#!/usr/bin/env node
+// Stand-in Claude CLI speaking the real stream-json protocol; these combinable words select behaviours:
+//   STUB:slow          take 1.5 seconds before answering
+//   STUB:busy <ms>     take that long before answering, saying something every 200 ms meanwhile
+//   STUB:hang          start, call a tool, then wait until stopped (exits 143 on SIGTERM, like the real CLI)
+//   STUB:ignore-term   as above but ignores SIGTERM, so only a forced kill ends it
+//   STUB:deaf          ignores SIGTERM but otherwise carries on and answers
+//   STUB:extra-tool    report a tool beyond the read-only set
+//   STUB:lost-tools    report the built-in tools only, as when the supplied tool server failed to start
+//   STUB:wrong-session report a different session id than the one requested
+//   STUB:auth-fail     fail the way a rejected login does: subtype "success" with is_error set
+//   STUB:orphan-pipe   start a separate process that keeps the output open, then wait until stopped
+//   STUB:stderr <text> print <text> on stderr
+//   STUB:ls            list what is in the working directory, two levels deep, in the answer
+//   STUB:tool <name> <json>   call a supplied tool as the real CLI would, and answer with what it returned
+//   STUB:cat <path>    put a file's contents in the answer (after any STUB:tool call)
+//   STUB:write <path> <word>   write a file holding that word, as a run that may edit would
+//   STUB:artifact <name>       leave that file where a test run's files are kept ("a-link": a link instead)
+//   STUB:leak          say the passwords in the file its browser was given, as a run that read them might
+//   STUB64:<base64>    stands for the text it encodes, unpacked before anything else is read
+//   STUB:plant <json>  write a line straight into the proposals file, past the tool's checks (tampering)
+//   STUB:sort-task     (when sorting) answer "change"; STUB:sort-test answers "test"
+//   STUB:sort-chatty|crash|slow|orphan|refused   (when sorting) answer badly in that way
+//   STUB:addressed     (when judging a reply without a mention) answer "yes"; otherwise "no"
+//   STUB:rules         repeat the operating rules it was given, lines joined with " / "
+//   STUB:started-with  repeat how it was told to start its tool program: everything a command line would show
+// Assumption, not verified against the real CLI: starting a session id that already exists is an error.
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const args = process.argv.slice(2);
+const valueOf = (flag) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined);
+const resume = valueOf('--resume');
+const sessionId = resume ?? valueOf('--session-id');
+// Like the real CLI, it reports the tools of a supplied tool server only when they are allowed.
+const toolPrograms = (() => {
+  try {
+    return JSON.parse(valueOf('--mcp-config') ?? '{}').mcpServers ?? {};
+  } catch {
+    return {};
+  }
+})();
+// A tool program named "browser" brings its tools with it, as the real one does.
+const tools = [valueOf('--tools'), valueOf('--mcp-config') ? valueOf('--allowedTools') : '', toolPrograms.browser && !process.env.STUB_NO_BROWSER ? 'mcp__browser__browser_navigate,mcp__browser__browser_take_screenshot' : '']
+  .join(',')
+  .split(',')
+  .filter(Boolean);
+const emit = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
+
+const twoLevels = () =>
+  fs.readdirSync('.').sort().flatMap((top) => (fs.statSync(top).isDirectory() ? fs.readdirSync(top).sort().map((name) => `${top}/${name}`) : [top]));
+
+// Lists a server's tools as the real CLI asks; a server that fails yields none, so the run lacks its tools.
+function serverTools(server) {
+  const { command, args: serverArgs, env } = toolPrograms[server];
+  const child = spawn(command, serverArgs, { env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+  return new Promise((done) => {
+    let buffer = '';
+    const giveUp = setTimeout(() => (child.kill(), done([])), 8000);
+    child.on('close', () => (clearTimeout(giveUp), done([])));
+    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+      buffer += chunk;
+      for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) {
+        const message = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        if (message.id === 1) {
+          send({ method: 'notifications/initialized' });
+          send({ id: 2, method: 'tools/list' });
+        } else if (message.id === 2) {
+          clearTimeout(giveUp);
+          child.kill();
+          done((message.result?.tools ?? []).map((tool) => `mcp__${server}__${tool.name}`));
+        }
+      }
+    });
+    send({ id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'stub', version: '0' } } });
+  });
+}
+async function wholeServerTools() {
+  const listed = (valueOf('--allowedTools') ?? '').split(',');
+  const asked = valueOf('--permission-mode') === 'bypassPermissions';
+  const servers = Object.keys(toolPrograms).filter((server) => server !== 'browser' && (asked || listed.includes(`mcp__${server}`)) && !(server === 'trex' && process.env.STUB_NO_BRIDGE));
+  return (await Promise.all(servers.map(serverTools))).flat();
+}
+
+function callTool(name, input) {
+  const servers = JSON.parse(valueOf('--mcp-config') ?? '{}').mcpServers ?? {};
+  // "server__tool" aims a call at a server by name; otherwise Trex's own, or whichever was supplied.
+  const [aimed, aimedTool] = name.includes('__') ? name.split('__') : [];
+  if (aimed) name = aimedTool;
+  const server = aimed ?? (servers.trex ? 'trex' : Object.keys(servers)[0]);
+  if (!server) return Promise.resolve('no tool server was supplied');
+  // Refused unless allowed by name or bypassed, as --permission-prompts none would.
+  const listed = (valueOf('--allowedTools') ?? '').split(',');
+  if (!servers[server]) return Promise.resolve('no such tool server');
+  if (valueOf('--permission-mode') !== 'bypassPermissions' && !listed.includes(`mcp__${server}__${name}`) && !listed.includes(`mcp__${server}`)) return Promise.resolve('tool not allowed');
+  const { command, args: serverArgs, env } = servers[server];
+  const child = spawn(command, serverArgs, { env, stdio: ['pipe', 'pipe', 'inherit'] });
+  const send = (message) => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
+  return new Promise((done) => {
+    let buffer = '';
+    child.on('close', () => done('the tool server exited without answering'));
+    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+      buffer += chunk;
+      for (let end = buffer.indexOf('\n'); end >= 0; end = buffer.indexOf('\n')) {
+        const message = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        if (message.id === 1) {
+          send({ method: 'notifications/initialized' });
+          send({ id: 2, method: 'tools/call', params: { name, arguments: input } });
+        } else if (message.id === 2) {
+          child.kill();
+          done(`${message.result?.isError ? 'ERROR ' : ''}${message.result?.content?.[0]?.text ?? JSON.stringify(message)}`);
+        }
+      }
+    });
+    send({ id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'stub', version: '0' } } });
+  });
+}
+
+// With stream-json input the first line is the question and each later one is a check of the answer.
+let question = '';
+let lastAnswer = '';
+let firstTools = [];
+if (valueOf('--input-format') === 'stream-json') {
+  let buffered = '';
+  let first = true;
+  process.stdin.setEncoding('utf8').on('data', (chunk) => {
+    buffered += chunk;
+    // Lines end where a line reader would end them, at the separators too, as the real reader may.
+    for (let end = buffered.search(/[\n\u2028\u2029]/); end >= 0; end = buffered.search(/[\n\u2028\u2029]/)) {
+      const line = buffered.slice(0, end);
+      buffered = buffered.slice(end + 1);
+      if (!line.trim()) continue;
+      const content = JSON.parse(line).message.content;
+      if (first) {
+        first = false;
+        question = content;
+        void answerQuestion();
+      } else checkAnswer(content);
+    }
+  });
+} else {
+  process.stdin.on('data', (chunk) => (question += chunk));
+  process.stdin.on('end', () => void answerQuestion());
+}
+
+function checkAnswer(asked) {
+  fs.appendFileSync(path.join(process.env.HOME, 'checked.log'), `${JSON.stringify({ asked })}\n`);
+  // Asked for it shorter: answered within the limit, or not, as the question says.
+  if (asked.includes('the limit is')) {
+    emit({ type: 'system', subtype: 'init', session_id: sessionId, model: 'stub-model', tools: firstTools, apiKeySource: 'none' });
+    if (question.includes('STUB:trim-error')) return void emit({ type: 'result', subtype: 'error_max_budget_usd', is_error: true, result: '', num_turns: 1, total_cost_usd: 0.006 });
+    const shorter = question.includes('STUB:trim-still-long') ? `still long: ${'word '.repeat(400)}` : `shorter: ${lastAnswer}`;
+    emit({ type: 'assistant', message: { id: 'msg_4', content: [{ type: 'text', text: shorter }] } });
+    return void emit({ type: 'result', subtype: 'success', is_error: false, result: `Cut it down.\n<answer>\n${shorter}\n</answer>`, num_turns: 1, total_cost_usd: 0.006 });
+  }
+  emit({ type: 'system', subtype: 'init', session_id: sessionId, model: 'stub-model', tools: firstTools, apiKeySource: 'none' });
+  if (question.includes('STUB:check-hang')) {
+    // Still working on it when its input is closed, as a real run is, until it is stopped.
+    process.on('SIGTERM', () => process.exit(143));
+    setInterval(() => undefined, 1000);
+    return;
+  }
+  if (question.includes('STUB:check-error')) {
+    emit({ type: 'result', subtype: 'error_max_budget_usd', is_error: true, result: '', num_turns: 1, total_cost_usd: 0.004 });
+    return;
+  }
+  const checked = question.includes('STUB:check-empty') ? '' : question.includes('STUB:check-short') ? 'I checked; the answer stands.' : question.includes('STUB:check-inline') ? `Notes first. <answer>checked: ${lastAnswer}</answer> Done.` : question.includes('STUB:check-unclosed') ? `Checked every claim.\n<answer>\nchecked: ${lastAnswer}` : question.includes('STUB:check-long') ? `checked: ${lastAnswer} ${'detail '.repeat(300)}` : question.includes('STUB:check-marked') ? `I checked it all. Here is the answer as I would send it.\n<answer>\nchecked: ${lastAnswer}\n</answer>\nThat is all I changed.` : `checked: ${lastAnswer}`;
+  emit({ type: 'assistant', message: { id: 'msg_3', content: [{ type: 'text', text: checked }] } });
+  emit({ type: 'result', subtype: 'success', is_error: false, result: checked, num_turns: 3, total_cost_usd: 0.004 });
+}
+
+async function answerQuestion() {
+  // Packed so the text is the run's own words, not read off a message that is searched for passwords.
+  question = question.replace(/STUB64:([A-Za-z0-9+/=]+)/g, (_, packed) => Buffer.from(packed, 'base64').toString('utf8'));
+  // Asked for one JSON reply: the short call that sorts a message into task or question.
+  if (valueOf('--output-format') === 'json') {
+    // Recorded so a test can tell whether the sorter was asked and what it could reach.
+    fs.appendFileSync(path.join(process.env.HOME, 'sorted.log'), `${JSON.stringify({ question, args, env: Object.keys(process.env).sort(), pid: process.pid })}\n`);
+    // The call that judges whether a reply without a mention is meant for Trex: "yes" only for STUB:addressed in its newest message.
+    if ((valueOf('--system-prompt') ?? '').includes('on behalf of Trex')) {
+      const newest = question.slice(question.indexOf('[Newest message'));
+      process.stdout.write(JSON.stringify({ type: 'result', is_error: false, result: newest.includes('STUB:addressed') ? 'yes' : 'no', total_cost_usd: 0.0001 }));
+      return;
+    }
+    if (question.includes('STUB:sort-crash')) process.exit(1);
+    if (question.includes('STUB:sort-slow')) return void setTimeout(() => undefined, 60_000);
+    if (question.includes('STUB:sort-orphan')) {
+      // Something it started keeps the output open after it has itself gone.
+      const helper = spawn('sleep', ['60'], { stdio: ['ignore', 'inherit', 'ignore'] });
+      fs.writeFileSync(path.join(process.env.HOME, 'sort-helper.pid'), String(helper.pid));
+      return void setTimeout(() => process.exit(0), 50);
+    }
+    const result = question.includes('STUB:sort-task') ? ' Change\n' : question.includes('STUB:sort-test') ? 'test' : question.includes('STUB:sort-chatty') ? 'I think this is a change.' : 'question';
+    process.stdout.write(JSON.stringify({ type: 'result', is_error: question.includes('STUB:sort-refused'), result: question.includes('STUB:sort-refused') ? 'Invalid API key' : result, total_cost_usd: 0.0002 }));
+    return;
+  }
+  // In a container the working directory has the name it was mounted under, whatever folder that really is.
+  const slug = (process.env.STUB_WORKDIR ?? process.cwd()).replace(/[^a-zA-Z0-9]/g, '-');
+  const sessionFile = path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(process.env.HOME, '.claude'), 'projects', slug, `${sessionId}.jsonl`);
+  if (resume && !fs.existsSync(sessionFile)) {
+    process.stderr.write(`No conversation found with session ID: ${resume}\n`);
+    process.exit(1);
+  }
+  if (!resume && fs.existsSync(sessionFile)) {
+    process.stderr.write(`Session ID ${sessionId} is already in use\n`);
+    process.exit(1);
+  }
+  const noted = question.match(/STUB:stderr (\S+)/)?.[1];
+  if (noted) process.stderr.write(`${noted}\n`);
+  fs.mkdirSync(path.dirname(sessionFile), { recursive: true });
+  fs.appendFileSync(sessionFile, `${JSON.stringify({ question })}\n`);
+  const asked = fs.readFileSync(sessionFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l).question);
+
+  const all = [...tools.filter((tool) => tool.split('__').length !== 2), ...(await wholeServerTools())];
+  firstTools = all;
+  emit({
+    type: 'system',
+    subtype: 'init',
+    session_id: question.includes('STUB:wrong-session') ? '00000000-0000-4000-8000-000000000000' : sessionId,
+    model: 'stub-model',
+    tools: question.includes('STUB:extra-tool') ? [...all, 'Bash'] : question.includes('STUB:lost-tools') ? all.filter((t) => !t.startsWith('mcp__')) : all,
+    apiKeySource: 'none',
+  });
+  emit({ type: 'assistant', message: { id: 'msg_1', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: 'README.md' } }], usage: { input_tokens: 2, output_tokens: 1 } } });
+  emit({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', content: 'file contents' }] } });
+
+  if (question.includes('STUB:orphan-pipe')) {
+    // A grandchild holding the output open, tagged with this test's home so only its own test file kills it.
+    spawn(process.execPath, ['-e', 'setTimeout(() => {}, 29_000)', `stub-orphan ${process.env.HOME ?? ''}`], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] }).unref();
+  }
+  if (/STUB:(hang|ignore-term|orphan-pipe)/.test(question)) {
+    process.on('SIGTERM', () => {
+      if (!question.includes('STUB:ignore-term')) process.exit(143);
+    });
+    setInterval(() => undefined, 1000);
+    return;
+  }
+
+  const busyFor = Number(question.match(/STUB:busy (\d+)/)?.[1] ?? 0);
+  if (busyFor > 0) {
+    // With STUB:steps it searches the code as it works, a step at a time, instead of only talking.
+    const saying = setInterval(() => emit({ type: 'assistant', message: { id: 'msg_busy', content: [question.includes('STUB:steps') ? { type: 'tool_use', id: `t${Date.now()}`, name: 'Grep', input: { pattern: 'x' } } : { type: 'text', text: 'still working' }] } }), 200);
+    setTimeout(() => clearInterval(saying), busyFor);
+  }
+  if (question.includes('STUB:deaf')) process.on('SIGTERM', () => undefined);
+  setTimeout(async () => {
+    const planted = question.match(/STUB:plant (\{.*?\})(?= STUB:|$)/)?.[1];
+    const server = Object.values(JSON.parse(valueOf('--mcp-config') ?? '{}').mcpServers ?? {})[0];
+    const proposals = server?.args[server.args.indexOf('--proposals') + 1];
+    if (planted && server?.args.includes('--proposals')) fs.appendFileSync(proposals, `${planted}\n`);
+    if (question.includes('STUB:auth-fail')) {
+      emit({ type: 'assistant', message: { id: 'msg_2', content: [{ type: 'text', text: 'Invalid API key' }] } });
+      emit({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key', num_turns: 1, total_cost_usd: 0 });
+      process.exit(1);
+    }
+    const rules = question.includes('STUB:rules') ? `; rules: ${(valueOf('--append-system-prompt') ?? '').trim().split('\n').join(' / ')}` : '';
+    const listing = question.includes('STUB:ls') ? `; files: ${twoLevels().join(',')}` : '';
+    // Any character at all inside the braces: a tool's input may hold marks that "." does not match.
+    const called = question.match(/STUB:tool (\S+) (\{[\s\S]*?\})(?= STUB:|$)/);
+    // Said in the stream as the real CLI says a call, before it is made.
+    if (called) emit({ type: 'assistant', message: { id: 'msg_tool', content: [{ type: 'tool_use', id: 't_stub', name: `mcp__${called[1]}`, input: JSON.parse(called[2]) }], usage: { input_tokens: 1, output_tokens: 1 } } });
+    const returned = called ? `; tool: ${await callTool(called[1], JSON.parse(called[2]))}` : '';
+    // The browser tool's output folder: the run sees it under /state, which is this process's HOME here.
+    const browserArgs = toolPrograms.browser?.args ?? [];
+    const kept = String(browserArgs[browserArgs.indexOf('--output-dir') + 1] ?? '').replace(/^\/state/, process.env.HOME);
+    for (const [, name] of question.matchAll(/STUB:artifact (\S+)/g)) {
+      if (name === 'a-link') fs.symlinkSync('/etc/hosts', path.join(kept, 'linked.png'));
+      else if (name === 'swap-folder') {
+        // The folder itself replaced by a link to another, with a file in it worth taking.
+        const elsewhere = path.join(process.env.HOME, 'elsewhere');
+        fs.mkdirSync(elsewhere, { recursive: true });
+        fs.writeFileSync(path.join(elsewhere, 'private-notes.md'), 'not this run\'s to hand over\n');
+        fs.rmSync(kept, { recursive: true, force: true });
+        fs.symlinkSync(elsewhere, kept);
+      } else if (name === 'in-a-folder') {
+        fs.mkdirSync(path.join(kept, 'screens'), { recursive: true });
+        fs.writeFileSync(path.join(kept, 'screens', 'deep.png'), 'x');
+      }
+      else if (fs.existsSync(kept) && !fs.lstatSync(kept).isSymbolicLink()) fs.writeFileSync(path.join(kept, name), `stand-in for ${name}\n`);
+    }
+    // Each one written relative to the working directory, as an edit by the run would be.
+    for (const [, file, text] of question.matchAll(/STUB:write (\S+) (\S+)/g)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${text}\n`);
+    }
+    const leaked = question.includes('STUB:leak') && process.env.STUB_SECRETS_FILE ? `; leaked: ${fs.readFileSync(process.env.STUB_SECRETS_FILE, 'utf8').trim()}` : '';
+    if (leaked) process.stderr.write(`${leaked}\n`);
+    if (leaked && kept && fs.existsSync(kept)) fs.writeFileSync(path.join(kept, 'notes.md'), `${leaked}\n`);
+    const wanted = question.match(/STUB:cat (\S+)/)?.[1];
+    const contents = wanted ? `; contents: ${fs.existsSync(wanted) ? fs.readFileSync(wanted, 'utf8').trim() : 'no such file'}` : '';
+    // What the run can read of the files attached in its thread, through the folder it was let read.
+    const attachedDir = valueOf('--add-dir');
+    const attachedSaid = question.includes('STUB:read-attached') ? `; attached: ${attachedDir && fs.existsSync(attachedDir) ? fs.readdirSync(attachedDir).sort().map((name) => `${name}=${fs.readFileSync(path.join(attachedDir, name), 'utf8').trim()}`).join(',') : 'no folder'}` : '';
+    const startedWith = question.includes('STUB:started-with') ? `; started with: ${valueOf('--mcp-config') ?? 'no tool program'}` : '';
+    const answer = `asked ${asked.length} time(s); first question: ${asked[0]}; this question: ${question}${listing}${returned}${contents}${startedWith}${attachedSaid}${rules}${leaked}`;
+    lastAnswer = answer;
+    emit({ type: 'assistant', message: { id: 'msg_2', content: [{ type: 'text', text: answer }], usage: { input_tokens: 2, output_tokens: 3 } } });
+    emit({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      result: answer,
+      num_turns: 2,
+      duration_ms: 5,
+      total_cost_usd: 0.001,
+      usage: { input_tokens: 4, output_tokens: 40, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    });
+  }, question.includes('STUB:slow') ? 1500 : busyFor);
+}

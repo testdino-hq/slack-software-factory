@@ -1,0 +1,8 @@
+{
+  "name": "trex-azure-mcp",
+  "private": true,
+  "description": "Azure's own tool server, which Trex starts as a program. Installed into data/tools/azure-mcp by scripts/install_tools.py.",
+  "dependencies": {
+    "@azure/mcp": "3.0.0"
+  }
+}

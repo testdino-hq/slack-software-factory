@@ -1,0 +1,24 @@
+# Trex's orchestrator as a systemd user service. Copy to ~/.config/systemd/user/, adjust the paths, then:
+#   systemctl --user daemon-reload && systemctl --user enable --now trex-orchestrator
+#   sudo loginctl enable-linger $USER     # keep it running after you log out
+# %h is your home folder. Node 24 or newer must be found on PATH below (add its folder if you use nvm).
+[Unit]
+Description=Trex orchestrator
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/trex
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Uncomment to allow changes (draft pull requests) and browser tests; off, Trex only answers.
+# Environment=TREX_TASKS=true
+# Docker must answer before Trex starts: runs and the sealed network need it.
+ExecStartPre=/bin/sh -c "until docker info >/dev/null 2>&1; do sleep 5; done"
+ExecStart=/usr/bin/env node src/cli/trex.mts serve
+Restart=always
+RestartSec=30
+StandardOutput=append:%h/trex/data/orchestrator.log
+StandardError=append:%h/trex/data/orchestrator.log
+
+[Install]
+WantedBy=default.target
